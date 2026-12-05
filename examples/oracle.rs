@@ -86,7 +86,16 @@ fn main() {
     phase(&m, "observe_neg", t);
 
     let t = Instant::now();
-    let _ = m.retract_facts("lemmajevgaun --corre_en--> hbd-24");
+    let (done, missing, died) = m.retract_facts(
+        "lemmajevgaun --corre_en--> hbd-24\nH_panel_dos_clases_tipo_fallo --status--> refuted",
+    );
+    // the consequence report is part of the answer too
+    std::fs::write(
+        format!("{out}/retract-report.txt"),
+        format!("done={done:?}\nmissing={missing:?}\ndied:\n{}\n", died.join("\n")),
+    )
+    .unwrap();
+    println!("retract died={}", died.len());
     phase(&m, "retract", t);
 
     let t = Instant::now();

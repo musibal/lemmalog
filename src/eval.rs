@@ -7,6 +7,60 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+/// FxHash (rustc's hasher): a multiply-rotate per word. The engine's maps
+/// are keyed by interned symbols, small ints and predicate names it built
+/// itself, so SipHash's flooding resistance bought nothing and cost ~8% of
+/// the fixpoint. Iteration order of these maps never reaches an answer
+/// (it was already random per process under SipHash).
+#[derive(Default, Clone, Copy)]
+pub struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.add(u64::from_le_bytes(c.try_into().expect("8 bytes")));
+        }
+        for &b in chunks.remainder() {
+            self.add(b as u64);
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(i as u64)
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(i as u64)
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i)
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64)
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.add(i as u64)
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, w: u64) {
+        self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+pub type FxMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+
 /// Semiring annotation carried by every fact:
 /// confidence in [0,1] (product t-norm on joins) and provenance
 /// (set of episode/source ids, union on joins).
@@ -307,9 +361,9 @@ pub struct Row<A = Ann> {
 #[derive(Debug, Clone)]
 pub struct Relation<A = Ann> {
     pub rows: Vec<Row<A>>,
-    by_key: HashMap<Vec<Value>, usize>,
+    by_key: FxMap<Vec<Value>, usize>,
     /// position -> value -> row ids
-    idx: HashMap<usize, HashMap<Value, Vec<usize>>>,
+    idx: FxMap<usize, FxMap<Value, Vec<usize>>>,
     /// Facts added since the last completed `run()` (epoch delta).
     pub pending: BTreeSet<Vec<Value>>,
 }
@@ -323,8 +377,8 @@ impl<A> Default for Relation<A> {
     fn default() -> Self {
         Relation {
             rows: Vec::new(),
-            by_key: HashMap::new(),
-            idx: HashMap::new(),
+            by_key: FxMap::default(),
+            idx: FxMap::default(),
             pending: BTreeSet::new(),
         }
     }
@@ -490,7 +544,7 @@ impl<A: Annotation> Relation<A> {
 /// recorded so a join can undo them on backtrack instead of cloning the
 /// whole environment per candidate.
 struct Env<A> {
-    map: HashMap<String, Value>,
+    map: FxMap<String, Value>,
     ann: A,
     body_keys: Vec<Key>,
     trail: Vec<(String, Option<Value>)>,
@@ -507,7 +561,7 @@ struct Mark<A> {
 impl<A: Annotation> Env<A> {
     fn new() -> Self {
         Env {
-            map: HashMap::new(),
+            map: FxMap::default(),
             ann: A::one(),
             body_keys: Vec::new(),
             trail: Vec::new(),
@@ -559,7 +613,7 @@ impl<A: Annotation> Env<A> {
 
 pub struct Engine<A = Ann> {
     pub interner: Interner,
-    pub relations: HashMap<String, Relation<A>>,
+    pub relations: FxMap<String, Relation<A>>,
     pub clauses: Vec<Clause>,
     pub now: i64,
     /// Facts derived by the most recent ask_deep (demand-slice size).
@@ -624,7 +678,7 @@ impl<A: Annotation> Default for Engine<A> {
     fn default() -> Self {
         Engine {
             interner: Interner::new(),
-            relations: HashMap::new(),
+            relations: FxMap::default(),
             clauses: Vec::new(),
             now: 0,
             last_demand_facts: 0,

@@ -150,7 +150,7 @@ impl Ann {
 /// delta on *fact* novelty rather than on annotation change -- see
 /// `emit_head`. A carrier that wants annotation changes to propagate needs
 /// law 6 for real.
-pub trait Annotation: Clone + std::fmt::Debug + PartialEq {
+pub trait Annotation: Clone + std::fmt::Debug + PartialEq + Send + Sync {
     /// Semiring one: the empty body product. Also the annotation at which
     /// program-embedded ground facts are minted.
     fn one() -> Self;
@@ -614,6 +614,12 @@ impl<A: Annotation> Env<A> {
 pub struct Engine<A = Ann> {
     pub interner: Interner,
     pub relations: FxMap<String, Relation<A>>,
+    /// Worker threads for solving rules that do not read their own stratum
+    /// (`LEMMALOG_THREADS`, default: every core; 1 = fully sequential).
+    pub solver_threads: usize,
+    /// Fewest delta keys in one iteration worth starting threads for
+    /// (`LEMMALOG_PAR_MIN`, default 512).
+    pub par_min: usize,
     pub clauses: Vec<Clause>,
     pub now: i64,
     /// Facts derived by the most recent ask_deep (demand-slice size).
@@ -679,6 +685,11 @@ impl<A: Annotation> Default for Engine<A> {
         Engine {
             interner: Interner::new(),
             relations: FxMap::default(),
+            solver_threads: worker_threads(),
+            par_min: std::env::var("LEMMALOG_PAR_MIN")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(512),
             clauses: Vec::new(),
             now: 0,
             last_demand_facts: 0,
@@ -1815,8 +1826,35 @@ impl<A: Annotation> Engine<A> {
         };
         let mut by_clause: std::collections::HashMap<String, (f64, usize)> =
             std::collections::HashMap::new();
+        // Rules that read nothing this stratum writes see the same store all
+        // stratum long, so their searches can run on every core ahead of the
+        // sequential pass; their solutions are then stored in exactly the
+        // order the sequential pass would have produced them. A head constant
+        // that is not interned yet keeps the rule sequential (interning order
+        // is observable through symbol ids).
+        let heads_here: BTreeSet<&str> = clauses.iter().map(|c| c.head.pred.as_str()).collect();
+        let parallel_safe: Vec<bool> = clauses
+            .iter()
+            .map(|c| {
+                c.body.iter().any(|l| matches!(l, Lit::Pos(_)))
+                    && c.body.iter().all(|l| match l {
+                        Lit::Pos(a) | Lit::Neg(a) => !heads_here.contains(a.pred.as_str()),
+                        _ => true,
+                    })
+                    && c.head.args.iter().all(|t| match t {
+                        Term::Sym(s) => self.interner.lookup(s).is_some(),
+                        _ => true,
+                    })
+            })
+            .collect();
+        let threads = self.solver_threads;
         loop {
             let mut new_facts: Vec<Key> = Vec::new();
+            let mut solved = if threads > 1 {
+                self.solve_safe_in_parallel(&clauses, &parallel_safe, &delta, threads)
+            } else {
+                HashMap::new()
+            };
             for (cpos, clause) in clauses.iter().enumerate() {
                 let pos: Vec<usize> = clause
                     .body
@@ -1842,7 +1880,16 @@ impl<A: Annotation> Engine<A> {
                         None
                     };
                     let before = if prof { new_facts.len() } else { 0 };
-                    self.fire_delta_version(clause, ai, &delta, &mut new_facts);
+                    match solved.remove(&(cpos, ai)) {
+                        Some(chunks) => {
+                            for cand in chunks.into_iter().flatten() {
+                                if let Some(k) = self.emit_args(clause, cand.args, cand.ann, &cand.body) {
+                                    new_facts.push(k);
+                                }
+                            }
+                        }
+                        None => self.fire_delta_version(clause, ai, &delta, &mut new_facts),
+                    }
                     if let Some(t0) = t0 {
                         let e = by_clause.entry(labels[cpos].clone()).or_insert((0.0, 0));
                         e.0 += t0.elapsed().as_secs_f64() * 1000.0;
@@ -1871,6 +1918,96 @@ impl<A: Annotation> Engine<A> {
         }
 
         total_new
+    }
+
+    /// Solve every delta version of the parallel-safe rules on `threads`
+    /// workers. Returns, per (clause position, atom), the solutions of each
+    /// contiguous chunk of delta keys in key order: concatenated, they are
+    /// exactly what `fire_delta_version` would emit, in the same order.
+    /// Below `par_min` delta keys the threads cost more than they save and
+    /// nothing is returned, which keeps every rule on the sequential path.
+    fn solve_safe_in_parallel(
+        &self,
+        clauses: &[Clause],
+        safe: &[bool],
+        delta: &HashMap<String, BTreeSet<Vec<Value>>>,
+        threads: usize,
+    ) -> HashMap<(usize, usize), Vec<Vec<Cand<A>>>> {
+        let mut jobs: Vec<(usize, usize, Vec<&Vec<Value>>)> = Vec::new();
+        for (cpos, c) in clauses.iter().enumerate() {
+            if !safe[cpos] {
+                continue;
+            }
+            for (ai, l) in c.body.iter().enumerate() {
+                if let Lit::Pos(a) = l {
+                    if let Some(keys) = delta.get(&a.pred) {
+                        jobs.push((cpos, ai, keys.iter().collect()));
+                    }
+                }
+            }
+        }
+        let total: usize = jobs.iter().map(|j| j.2.len()).sum();
+        if total < self.par_min.max(1) {
+            return HashMap::new();
+        }
+        let chunk = (total / (threads * 8)).max(32);
+        let tasks: Vec<(usize, usize, usize, &[&Vec<Value>])> = jobs
+            .iter()
+            .enumerate()
+            .flat_map(|(j, (cpos, ai, keys))| {
+                keys.chunks(chunk).map(move |ks| (j, *cpos, *ai, ks))
+            })
+            .collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut results: Vec<Option<Vec<Cand<A>>>> = (0..tasks.len()).map(|_| None).collect();
+        std::thread::scope(|sc| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    sc.spawn(|| {
+                        let mut done: Vec<(usize, Vec<Cand<A>>)> = Vec::new();
+                        loop {
+                            let t = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(_, cpos, ai, ks)) = tasks.get(t) else { break };
+                            done.push((t, self.solve_delta_keys(&clauses[cpos], ai, ks)));
+                        }
+                        done
+                    })
+                })
+                .collect();
+            for w in workers {
+                for (t, cands) in w.join().expect("solver thread panicked") {
+                    results[t] = Some(cands);
+                }
+            }
+        });
+        let mut out: HashMap<(usize, usize), Vec<Vec<Cand<A>>>> = HashMap::new();
+        for ((_, cpos, ai, _), r) in tasks.iter().zip(results) {
+            out.entry((*cpos, *ai)).or_default().push(r.expect("every task ran"));
+        }
+        out
+    }
+
+    /// `fire_delta_version` for a slice of delta keys, read-only: the same
+    /// search, with solutions recorded instead of stored.
+    fn solve_delta_keys(&self, clause: &Clause, ai: usize, keys: &[&Vec<Value>]) -> Vec<Cand<A>> {
+        let Lit::Pos(atom) = &clause.body[ai] else {
+            return Vec::new();
+        };
+        let mut col = Collect { e: self, out: Vec::new() };
+        for &k in keys {
+            let ann = match self.relations.get(&atom.pred).and_then(|r| r.get(k)) {
+                Some(f) => f.ann.clone(),
+                None => continue,
+            };
+            let mut env = Env::new();
+            env.ann = A::one().times(&ann);
+            env.body_keys = vec![(atom.pred.clone(), k.clone())];
+            if !self.bind_args(&atom.args, k, &mut env) {
+                continue;
+            }
+            solve(&mut col, clause, 0, ai, &mut env);
+        }
+        col.out
     }
 
     /// Fire one delta version of a rule: body atom `ai` binds against delta
@@ -1944,145 +2081,7 @@ impl<A: Annotation> Engine<A> {
         env: &mut Env<A>,
         out: &mut Vec<Key>,
     ) -> bool {
-        if i == clause.body.len() {
-            if let Some(k) = self.emit_head(clause, env) {
-                out.push(k);
-                return true;
-            }
-            return false;
-        }
-        if i == skip {
-            return self.solve_all(clause, i + 1, skip, env, out);
-        }
-        match &clause.body[i] {
-            Lit::Pos(atom) => {
-                let bound = self.resolve_bound(&atom.args, env);
-                let ids = match self.relations.get(&atom.pred) {
-                    Some(rel) => rel.lookup(&bound),
-                    None => Vec::new(),
-                };
-                let mut any = false;
-                let outer = env.mark();
-                for id in ids {
-                    // fetch under a fresh immutable borrow; ids stay valid
-                    // because rows are never removed mid-stratum (retraction
-                    // only happens between runs)
-                    let (k, ann) = {
-                        let rel = match self.relations.get(&atom.pred) {
-                            Some(r) => r,
-                            None => continue,
-                        };
-                        let row = &rel.rows[id];
-                        (row.key.clone(), row.fact.ann.clone())
-                    };
-                    let mark = env.mark();
-                    env.ann = env.ann.times(&ann);
-                    env.body_keys.push((atom.pred.clone(), k.clone()));
-                    if self.bind_args(&atom.args, &k, env)
-                        && self.solve_all(clause, i + 1, skip, env, out)
-                    {
-                        any = true;
-                    }
-                    env.undo(&mark);
-                }
-                env.undo(&outer);
-                any
-            }
-            Lit::Neg(atom) => {
-                // negation-as-absence against the full relation; the stratum
-                // is already complete for lower-stratum predicates
-                // Negation is the one site where an annotation can change which
-                // facts EXIST, so it goes through the trait rather than through a
-                // bare existence test. The default `negate` reproduces
-                // negation-as-absence exactly: a match yields `zero()`, which
-                // prunes here just as `return false` did, and an absence yields
-                // `one()`, which multiplies away.
-                let factor = A::negate(self.match_ann(atom, env).as_ref());
-                if factor.is_zero() {
-                    return false;
-                }
-                let mark = env.mark();
-                env.ann = env.ann.times(&factor);
-                let any = self.solve_all(clause, i + 1, skip, env, out);
-                env.undo(&mark);
-                any
-            }
-            Lit::Now(t) => match t {
-                Term::Wildcard => self.solve_all(clause, i + 1, skip, env, out),
-                Term::Int(v) => {
-                    if *v == self.now {
-                        self.solve_all(clause, i + 1, skip, env, out)
-                    } else {
-                        false
-                    }
-                }
-                Term::Agg(..) => false, // aggregates never appear in bodies
-                Term::Var(v) => match env.map.get(v) {
-                    Some(Value::Int(x)) if *x == self.now => {
-                        self.solve_all(clause, i + 1, skip, env, out)
-                    }
-                    Some(_) => false,
-                    None => {
-                        env.bind(v, Value::Int(self.now));
-                        self.solve_all(clause, i + 1, skip, env, out)
-                    }
-                },
-                Term::Sym(_) => false,
-            },
-            Lit::Cmp(op, a, b) => {
-                use crate::ast::Expr;
-                let av = self.resolve_term(a, env);
-                // plain-term RHS (covers symbol equality) first
-                if let Expr::T(bt) = b {
-                    match (av, self.resolve_term(bt, env)) {
-                        (Some(av), Some(bv)) => {
-                            return if cmp_holds(*op, av, bv) {
-                                self.solve_all(clause, i + 1, skip, env, out)
-                            } else {
-                                false
-                            };
-                        }
-                        (None, Some(bv)) => {
-                            if let Term::Var(v) = a {
-                                env.bind(v, bv);
-                                return self.solve_all(clause, i + 1, skip, env, out);
-                            }
-                            return false;
-                        }
-                        _ => {}
-                    }
-                }
-                // arithmetic path: expr = coeff * X + const
-                if let Some((coeff, c, var)) = linearize(b, env) {
-                    match (av, coeff) {
-                        (Some(av), 0) => {
-                            return if cmp_holds(*op, av, Value::Int(c)) {
-                                self.solve_all(clause, i + 1, skip, env, out)
-                            } else {
-                                false
-                            };
-                        }
-                        (Some(av), 1) => {
-                            // RHS is X + c; solvable for equality: av = X + c
-                            if *op == CmpOp::Eq {
-                                if let (Some(v), Some(ai)) = (var.as_ref(), av.as_int()) {
-                                    env.bind(v, Value::Int(ai - c));
-                                    return self.solve_all(clause, i + 1, skip, env, out);
-                                }
-                            }
-                        }
-                        (None, 0) => {
-                            if let Term::Var(v) = a {
-                                env.bind(v, Value::Int(c));
-                                return self.solve_all(clause, i + 1, skip, env, out);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                false
-            }
-        }
+        solve(&mut Emit { e: self, out }, clause, i, skip, env)
     }
 
     /// The single reading of a symbol constant: the symbol the store knows
@@ -2208,13 +2207,36 @@ impl<A: Annotation> Engine<A> {
             };
             args.push(v);
         }
+        self.emit_args(clause, args, env.ann.clone(), &env.body_keys)
+    }
+
+    /// `emit_head`'s head arguments without interning: `None` when a head
+    /// constant is not yet a symbol (the caller then keeps that rule on the
+    /// sequential path, where interning order stays what it always was).
+    fn head_args_ro(&self, clause: &Clause, env: &Env<A>) -> Option<Vec<Value>> {
+        let mut args = Vec::with_capacity(clause.head.args.len());
+        for t in &clause.head.args {
+            args.push(match t {
+                Term::Sym(s) => Value::Sym(self.interner.lookup(s)?),
+                Term::Int(i) => Value::Int(*i),
+                Term::Var(v) => *env.map.get(v)?,
+                Term::Wildcard | Term::Agg(..) => return None,
+            });
+        }
+        Some(args)
+    }
+
+    /// Store one derivation of `clause` with head `args`: merge into an
+    /// existing row or insert a new one. Shared by the immediate path and by
+    /// candidates collected on worker threads, so both store identically.
+    fn emit_args(&mut self, clause: &Clause, args: Vec<Value>, ann: A, body: &[Key]) -> Option<Key> {
         // Stamp the body product with this derivation's identity before it is
         // summed into the head; the default impl is a no-op. The identity is
         // the clause's content, not `rule` - `rule` is the why() label, which
         // is shared by every unnamed clause of one head predicate.
-        let mut ann = env.ann.clone();
+        let mut ann = ann;
         if A::derives() {
-            ann = ann.derive(clause.id(), &env.body_keys);
+            ann = ann.derive(clause.id(), body);
         }
         // Duplicate emission is the hot path in recursive fixpoints (each
         // derivation arrives once per body-atom permutation): `rule` and the
@@ -2231,7 +2253,7 @@ impl<A: Annotation> Engine<A> {
                             .name
                             .clone()
                             .unwrap_or_else(|| format!("rule/{}", clause.head.pred)),
-                        body: env.body_keys.clone(),
+                        body: body.to_vec(),
                     }
                 };
                 if rel.merge_ann(&args, &ann, support) {
@@ -2250,7 +2272,7 @@ impl<A: Annotation> Engine<A> {
                         .name
                         .clone()
                         .unwrap_or_else(|| format!("rule/{}", clause.head.pred)),
-                    body: env.body_keys.clone(),
+                    body: body.to_vec(),
                 }],
             },
         );
@@ -2554,6 +2576,220 @@ fn combine(
 }
 
 /// DFS reachability over the IDB dependency graph.
+/// The one join search. `L` decides what a solution does: `Emit` stores it
+/// at once (the sequential evaluator, whose later lookups may see it), and
+/// `Collect` only records it, read-only, so independent rules can be solved
+/// on several threads and emitted afterwards in the sequential order.
+fn solve<A: Annotation, L: Leaf<A>>(
+    s: &mut L,
+    clause: &Clause,
+    i: usize,
+    skip: usize,
+    env: &mut Env<A>,
+) -> bool {
+    if i == clause.body.len() {
+        return s.leaf(clause, env);
+    }
+    if i == skip {
+        return solve(s, clause, i + 1, skip, env);
+    }
+    match &clause.body[i] {
+        Lit::Pos(atom) => {
+            let bound = s.eng().resolve_bound(&atom.args, env);
+            let ids = match s.eng().relations.get(&atom.pred) {
+                Some(rel) => rel.lookup(&bound),
+                None => Vec::new(),
+            };
+            let mut any = false;
+            let outer = env.mark();
+            for id in ids {
+                // fetch under a fresh immutable borrow; ids stay valid
+                // because rows are never removed mid-stratum (retraction
+                // only happens between runs)
+                let (k, ann) = {
+                    let rel = match s.eng().relations.get(&atom.pred) {
+                        Some(r) => r,
+                        None => continue,
+                    };
+                    let row = &rel.rows[id];
+                    (row.key.clone(), row.fact.ann.clone())
+                };
+                let mark = env.mark();
+                env.ann = env.ann.times(&ann);
+                env.body_keys.push((atom.pred.clone(), k.clone()));
+                if s.eng().bind_args(&atom.args, &k, env)
+                    && solve(s, clause, i + 1, skip, env)
+                {
+                    any = true;
+                }
+                env.undo(&mark);
+            }
+            env.undo(&outer);
+            any
+        }
+        Lit::Neg(atom) => {
+            // negation-as-absence against the full relation; the stratum
+            // is already complete for lower-stratum predicates
+            // Negation is the one site where an annotation can change which
+            // facts EXIST, so it goes through the trait rather than through a
+            // bare existence test. The default `negate` reproduces
+            // negation-as-absence exactly: a match yields `zero()`, which
+            // prunes here just as `return false` did, and an absence yields
+            // `one()`, which multiplies away.
+            let factor = A::negate(s.eng().match_ann(atom, env).as_ref());
+            if factor.is_zero() {
+                return false;
+            }
+            let mark = env.mark();
+            env.ann = env.ann.times(&factor);
+            let any = solve(s, clause, i + 1, skip, env);
+            env.undo(&mark);
+            any
+        }
+        Lit::Now(t) => match t {
+            Term::Wildcard => solve(s, clause, i + 1, skip, env),
+            Term::Int(v) => {
+                if *v == s.eng().now {
+                    solve(s, clause, i + 1, skip, env)
+                } else {
+                    false
+                }
+            }
+            Term::Agg(..) => false, // aggregates never appear in bodies
+            Term::Var(v) => match env.map.get(v) {
+                Some(Value::Int(x)) if *x == s.eng().now => {
+                    solve(s, clause, i + 1, skip, env)
+                }
+                Some(_) => false,
+                None => {
+                    env.bind(v, Value::Int(s.eng().now));
+                    solve(s, clause, i + 1, skip, env)
+                }
+            },
+            Term::Sym(_) => false,
+        },
+        Lit::Cmp(op, a, b) => {
+            use crate::ast::Expr;
+            let av = s.eng().resolve_term(a, env);
+            // plain-term RHS (covers symbol equality) first
+            if let Expr::T(bt) = b {
+                match (av, s.eng().resolve_term(bt, env)) {
+                    (Some(av), Some(bv)) => {
+                        return if cmp_holds(*op, av, bv) {
+                            solve(s, clause, i + 1, skip, env)
+                        } else {
+                            false
+                        };
+                    }
+                    (None, Some(bv)) => {
+                        if let Term::Var(v) = a {
+                            env.bind(v, bv);
+                            return solve(s, clause, i + 1, skip, env);
+                        }
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            // arithmetic path: expr = coeff * X + const
+            if let Some((coeff, c, var)) = linearize(b, env) {
+                match (av, coeff) {
+                    (Some(av), 0) => {
+                        return if cmp_holds(*op, av, Value::Int(c)) {
+                            solve(s, clause, i + 1, skip, env)
+                        } else {
+                            false
+                        };
+                    }
+                    (Some(av), 1) => {
+                        // RHS is X + c; solvable for equality: av = X + c
+                        if *op == CmpOp::Eq {
+                            if let (Some(v), Some(ai)) = (var.as_ref(), av.as_int()) {
+                                env.bind(v, Value::Int(ai - c));
+                                return solve(s, clause, i + 1, skip, env);
+                            }
+                        }
+                    }
+                    (None, 0) => {
+                        if let Term::Var(v) = a {
+                            env.bind(v, Value::Int(c));
+                            return solve(s, clause, i + 1, skip, env);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+    }
+}
+
+trait Leaf<A: Annotation> {
+    fn eng(&self) -> &Engine<A>;
+    fn leaf(&mut self, clause: &Clause, env: &Env<A>) -> bool;
+}
+
+struct Emit<'a, A: Annotation> {
+    e: &'a mut Engine<A>,
+    out: &'a mut Vec<Key>,
+}
+
+impl<A: Annotation> Leaf<A> for Emit<'_, A> {
+    fn eng(&self) -> &Engine<A> {
+        self.e
+    }
+    fn leaf(&mut self, clause: &Clause, env: &Env<A>) -> bool {
+        match self.e.emit_head(clause, env) {
+            Some(k) => {
+                self.out.push(k);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// A solution found by a read-only search, emitted later.
+struct Cand<A> {
+    args: Vec<Value>,
+    ann: A,
+    body: Vec<Key>,
+}
+
+struct Collect<'a, A: Annotation> {
+    e: &'a Engine<A>,
+    out: Vec<Cand<A>>,
+}
+
+impl<A: Annotation> Leaf<A> for Collect<'_, A> {
+    fn eng(&self) -> &Engine<A> {
+        self.e
+    }
+    fn leaf(&mut self, clause: &Clause, env: &Env<A>) -> bool {
+        match self.e.head_args_ro(clause, env) {
+            Some(args) => {
+                self.out.push(Cand {
+                    args,
+                    ann: env.ann.clone(),
+                    body: env.body_keys.clone(),
+                });
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+
+/// Worker threads for rule solving: `LEMMALOG_THREADS`, else every core.
+fn worker_threads() -> usize {
+    std::env::var("LEMMALOG_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        .max(1)
+}
+
 fn reaches(deps: &HashMap<&str, Vec<(&str, bool)>>, from: &str, to: &str) -> bool {
     let mut seen = BTreeSet::new();
     let mut stack = vec![from];

@@ -392,11 +392,12 @@ impl<A> Default for Relation<A> {
 impl<A: Annotation> Relation<A> {
     /// Insert or merge. Returns true if the fact is new.
     fn insert(&mut self, args: Vec<Value>, f: StoredFact<A>) -> bool {
-        self.version += 1;
         if let Some(&id) = self.by_key.get(&args) {
             let existing = &mut self.rows[id].fact;
             // lattice-merge annotations: the semiring sum
-            existing.ann = existing.ann.plus(&f.ann);
+            let merged = existing.ann.plus(&f.ann);
+            let mut changed = merged != existing.ann;
+            existing.ann = merged;
             if existing.supports.len() < SUPPORT_CAP {
                 for s in f.supports {
                     if existing.supports.len() >= SUPPORT_CAP {
@@ -404,11 +405,16 @@ impl<A: Annotation> Relation<A> {
                     }
                     if !existing.supports.contains(&s) {
                         existing.supports.push(s);
+                        changed = true;
                     }
                 }
             }
+            // an identical re-derivation is not a change: the version keys
+            // reader caches, and every MCP call runs the engine
+            self.version += changed as u64;
             false
         } else {
+            self.version += 1;
             let id = self.rows.len();
             self.index_row(id, &args);
             self.by_key.insert(args.clone(), id);
@@ -516,12 +522,15 @@ impl<A: Annotation> Relation<A> {
     /// under the witness cap; returns true (existing) either way.
     pub fn merge_ann(&mut self, args: &[Value], ann: &A, support: Support) -> bool {
         if let Some(&id) = self.by_key.get(args) {
-            self.version += 1;
             let existing = &mut self.rows[id].fact;
-            existing.ann = existing.ann.plus(ann);
+            let merged = existing.ann.plus(ann);
+            let mut changed = merged != existing.ann;
+            existing.ann = merged;
             if existing.supports.len() < SUPPORT_CAP && !existing.supports.contains(&support) {
                 existing.supports.push(support);
+                changed = true;
             }
+            self.version += changed as u64;
             true
         } else {
             false

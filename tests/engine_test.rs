@@ -790,3 +790,27 @@ fn batch_head_counts_report_rows_per_rule_head() {
     );
     assert!(e.batch_head_counts("nope").is_empty());
 }
+
+#[test]
+fn rederiving_identical_facts_keeps_the_content_version() {
+    let mut e = Engine::new();
+    e.install_program("q(X) :- p(X).").unwrap();
+    let a = e.sym("a");
+    e.declare("p", &[a], Ann::unit());
+    e.run();
+    let v = e.content_version();
+    // asserting and re-deriving the same facts with the same annotations is
+    // not a change: the MCP runs on every call, and caches keyed on the
+    // version (lemmalog_context) must survive it
+    e.declare("p", &[a], Ann::unit());
+    e.run();
+    e.set_now(11);
+    e.run();
+    assert_eq!(e.query("q", &[]).len(), 1);
+    assert_eq!(e.content_version(), v);
+    // a real change still moves it
+    let b = e.sym("b");
+    e.declare("p", &[b], Ann::unit());
+    e.run();
+    assert_ne!(e.content_version(), v);
+}

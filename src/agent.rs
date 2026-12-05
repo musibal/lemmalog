@@ -1231,13 +1231,17 @@ impl<X: Extractor> AgentMemory<X> {
         {
             let mut holders: std::collections::BTreeMap<String, usize> =
                 std::collections::BTreeMap::new();
+            // first-seen order (it orders the "NO topic facts" line); the set
+            // keeps the dedup linear: Vec::contains over ~24k current rows was
+            // most of a cached lemmalog_context call (~400 ms)
             let mut subjects: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             for key in self.engine.relation_keys("current") {
                 if key.len() != 3 {
                     continue;
                 }
                 let subj = self.engine.interner.display(&key[0]).to_string();
-                if !subjects.contains(&subj) {
+                if seen.insert(subj.clone()) {
                     subjects.push(subj.clone());
                 }
                 let line = format!(

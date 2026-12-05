@@ -987,11 +987,23 @@ impl<A: Annotation> Engine<A> {
             depth.insert(p.to_string(), scc_level[scc_of[i]]);
         }
 
+        // A clause installed twice (same name, head and body) derives exactly
+        // the same rows under set semantics, so evaluating it again only
+        // burns time: the live store carried `current_canon` four times and
+        // `same_as`/`maps_to` three times. The content hash finds candidates;
+        // full structural equality decides, so a hash collision can never
+        // drop a different rule.
+        let mut seen: HashMap<crate::ast::ClauseId, Vec<usize>> = HashMap::new();
         let mut strata: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         for (i, c) in self.clauses.iter().enumerate() {
             if c.is_fact {
                 continue;
             }
+            let twins = seen.entry(c.id()).or_default();
+            if twins.iter().any(|&j| self.clauses[j] == *c) {
+                continue;
+            }
+            twins.push(i);
             let d = depth[&c.head.pred];
             strata.entry(d).or_default().push(i);
         }

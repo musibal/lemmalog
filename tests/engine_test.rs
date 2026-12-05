@@ -619,3 +619,41 @@ fn stale_negation_rebuild_runs_once_per_run() {
         "{k1:?}"
     );
 }
+
+#[test]
+fn identical_rule_installed_twice_is_evaluated_once_with_same_answers() {
+    let rule = "reports_to(X,Y) :- edge(X,\"manager\",Y,_,_,_).\n\
+                reports_to(X,Z) :- reports_to(X,Y), reports_to(Y,Z).";
+    let mut once = Engine::new();
+    once.install_program(rule).unwrap();
+    let mut twice = Engine::new();
+    twice.install_program(rule).unwrap();
+    twice.install_program(rule).unwrap();
+    for e in [&mut once, &mut twice] {
+        edge(e, "alice", "manager", "bob", 0, i64::MAX, 1);
+        edge(e, "bob", "manager", "carol", 0, i64::MAX, 1);
+        e.run();
+    }
+    // the duplicate batch stays installed (uninstall keeps working) ...
+    assert_eq!(twice.clauses.len(), 2 * once.clauses.len());
+    // ... but each distinct rule is scheduled once
+    let scheduled = |e: &Engine| e.strata().unwrap().iter().map(Vec::len).sum::<usize>();
+    assert_eq!(scheduled(&twice), scheduled(&once));
+    let mut a = once.ask("reports_to(X, Y)").unwrap();
+    let mut b = twice.ask("reports_to(X, Y)").unwrap();
+    a.sort();
+    b.sort();
+    assert_eq!(a, b);
+    assert_eq!(a.len(), 3);
+}
+
+#[test]
+fn rules_that_differ_only_in_a_constant_are_both_kept() {
+    let mut e = Engine::new();
+    e.install_program("r(X) :- edge(X,\"a\",_,_,_,_).").unwrap();
+    e.install_program("r(X) :- edge(X,\"b\",_,_,_,_).").unwrap();
+    edge(&mut e, "x", "a", "o", 0, i64::MAX, 1);
+    edge(&mut e, "y", "b", "o", 0, i64::MAX, 1);
+    e.run();
+    assert_eq!(e.ask("r(X)").unwrap().len(), 2);
+}

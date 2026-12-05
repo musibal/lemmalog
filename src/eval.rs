@@ -660,6 +660,16 @@ pub struct Engine<A = Ann> {
     /// Predicates retracted since the last `run()`; triggers a scoped
     /// recompute of their transitive dependents.
     retracted: BTreeSet<String>,
+    /// `change_log` and `feed` keep about this many entries: past twice the
+    /// cap the oldest whole epochs are dropped. Unbounded, every full
+    /// recompute re-logged the whole derived store (~8M events, most of an
+    /// 8 GB RSS on the live server). `LEMMALOG_LOG_CAP`, default 100k.
+    pub log_cap: usize,
+    /// Entries ever dropped from `change_log`, so counts across a
+    /// compaction stay exact (`hypothetical`).
+    log_dropped: usize,
+    /// Oldest epoch still complete in `feed`; see `feed_floor`.
+    feed_floor: u64,
 }
 
 #[derive(Debug)]
@@ -712,6 +722,12 @@ impl<A: Annotation> Default for Engine<A> {
             last_run_log_len: 0,
             epoch: 0,
             retracted: BTreeSet::new(),
+            log_cap: std::env::var("LEMMALOG_LOG_CAP")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(100_000),
+            log_dropped: 0,
+            feed_floor: 0,
         }
     }
 }
@@ -762,13 +778,15 @@ impl<A: Annotation> Engine<A> {
         let backup_dirty = self.program_dirty;
         let backup_log_len = self.last_run_log_len;
         let backup_epoch = self.epoch;
-        let log_mark = self.change_log.len();
+        let log_mark = self.change_log.len() + self.log_dropped;
+        let backup_dropped = self.log_dropped;
+        let backup_floor = self.feed_floor;
 
         for (pred, args) in extra {
             self.declare(pred, args, A::one());
         }
         self.run();
-        self.last_hypothetical_facts = self.change_log.len() - log_mark;
+        self.last_hypothetical_facts = self.change_log.len() + self.log_dropped - log_mark;
         let rows = self.ask(goal)?;
 
         self.relations = backup_relations;
@@ -778,6 +796,8 @@ impl<A: Annotation> Engine<A> {
         self.program_dirty = backup_dirty;
         self.last_run_log_len = backup_log_len;
         self.epoch = backup_epoch;
+        self.log_dropped = backup_dropped;
+        self.feed_floor = backup_floor;
         Ok(rows)
     }
 
@@ -824,12 +844,45 @@ impl<A: Annotation> Engine<A> {
     /// checkpoint at `epoch()` right after a run and everything from the
     /// next turn's window arrives — additions, retractions, and wholesale
     /// clears — exactly what an external projection needs to stay in sync.
+    ///
+    /// Only epochs at or after `feed_floor()` are still complete: a
+    /// subscriber whose checkpoint is older must resync from scratch.
     pub fn changes_since(&self, epoch: u64) -> Vec<Change> {
         self.feed
             .iter()
             .filter(|c| c.epoch() >= epoch)
             .cloned()
             .collect()
+    }
+
+    /// Oldest epoch whose events are all still in the feed.
+    pub fn feed_floor(&self) -> u64 {
+        self.feed_floor
+    }
+
+    /// Drop the oldest whole epochs once a log passes twice `log_cap`,
+    /// keeping at most `log_cap` entries but never cutting into the newest
+    /// epoch (the window `changes_from` and the next run read).
+    fn compact_logs(&mut self) {
+        fn cut_point<T>(log: &[T], cap: usize, epoch_of: impl Fn(&T) -> u64) -> Option<(usize, u64)> {
+            let cap = cap.max(1);
+            if log.len() <= cap.saturating_mul(2) {
+                return None;
+            }
+            let newest = epoch_of(log.last()?);
+            let floor = (epoch_of(&log[log.len() - cap]) + 1).min(newest);
+            let cut = log.partition_point(|x| epoch_of(x) < floor);
+            (cut > 0).then_some((cut, floor))
+        }
+        if let Some((cut, _)) = cut_point(&self.change_log, self.log_cap, |x| x.0) {
+            self.change_log.drain(..cut);
+            self.log_dropped += cut;
+            self.last_run_log_len = self.last_run_log_len.saturating_sub(cut);
+        }
+        if let Some((cut, floor)) = cut_point(&self.feed, self.log_cap, Change::epoch) {
+            self.feed.drain(..cut);
+            self.feed_floor = floor;
+        }
     }
 
     pub fn set_now(&mut self, now: i64) {
@@ -1286,6 +1339,7 @@ impl<A: Annotation> Engine<A> {
         }
         self.last_run_log_len = self.change_log.len();
         self.epoch += 1;
+        self.compact_logs();
         derived
     }
 

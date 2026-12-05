@@ -742,3 +742,33 @@ fn provenance_union_is_the_set_union_in_every_sharing_case() {
     // shared, not copied: joining with a subset reuses the larger set
     assert!(std::sync::Arc::ptr_eq(&a.join(&sub).prov, &a.prov));
 }
+
+#[test]
+fn change_feed_is_bounded_and_reports_its_floor() {
+    let mut e = Engine::new();
+    e.log_cap = 10;
+    e.install_program("q(X) :- p(X).").unwrap();
+    for i in 0..40 {
+        let v = e.sym(&format!("v{i}"));
+        e.declare("p", &[v], Ann::unit());
+        e.run(); // each epoch logs p(v) and q(v): 2 entries
+    }
+    // compaction runs past 2x the cap and keeps whole recent epochs only
+    assert!(e.change_log.len() <= 2 * e.log_cap, "log {}", e.change_log.len());
+    assert!(e.feed.len() <= 2 * e.log_cap, "feed {}", e.feed.len());
+    let floor = e.feed_floor();
+    assert!(floor > 0, "old epochs were dropped");
+    assert!(e.changes_since(0).iter().all(|c| c.epoch() >= floor));
+    // the newest epoch is intact
+    let last = e.epoch() - 1;
+    let v39 = e.sym("v39");
+    let recent = e.changes_since(last);
+    assert!(recent.contains(&lemmalog::Change::Added(last, ("q".into(), vec![v39]))));
+    // derivation itself is untouched by compaction
+    assert_eq!(e.query("q", &[]).len(), 40);
+    // what_if still counts what it would add, across a compaction inside its run
+    let n = e.sym("new");
+    let _ = e.hypothetical(&[("p", &[n])], "q(X)").unwrap();
+    assert_eq!(e.last_hypothetical_facts, 2);
+    assert_eq!(e.query("q", &[]).len(), 40, "store restored");
+}

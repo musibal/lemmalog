@@ -772,6 +772,12 @@ fn tool_call(state: &mut State, name: &str, args: &J, path: Option<&str>) -> Res
             let events = e.changes_since(since);
             let epoch = e.epoch();
             let mut out = format!("epoch={epoch}\n");
+            let floor = e.feed_floor();
+            if since < floor {
+                out.push_str(&format!(
+                    "feed truncated: only epochs >= {floor} are kept; resync from current state\n"
+                ));
+            }
             if events.is_empty() {
                 out.push_str("no changes since that epoch");
             } else {

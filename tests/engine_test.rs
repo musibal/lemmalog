@@ -657,3 +657,49 @@ fn rules_that_differ_only_in_a_constant_are_both_kept() {
     e.run();
     assert_eq!(e.ask("r(X)").unwrap().len(), 2);
 }
+
+fn cleared(e: &Engine, pred: &str) -> usize {
+    e.feed
+        .iter()
+        .filter(|c| matches!(c, lemmalog::eval::Change::Cleared(_, p) if p == pred))
+        .count()
+}
+
+const NEG_PROGRAM: &str = "current(E,R,O) :- edge(E,R,O,VF,VT,_), now(T), VF =< T, T < VT.\n\
+     settled(H) :- current(H, \"status\", \"refuted\").\n\
+     open_h(H) :- current(H, \"hypothesis\", _), !settled(H).\n\
+     no_owner(X) :- current(X, \"item\", _), !current(X, \"owner\", _).";
+
+#[test]
+fn growth_that_cannot_match_a_negated_literal_does_not_rebuild_its_reader() {
+    let mut e = Engine::new();
+    e.install_program(NEG_PROGRAM).unwrap();
+    e.set_now(10);
+    edge(&mut e, "h1", "hypothesis", "x", 0, i64::MAX, 1);
+    edge(&mut e, "i1", "item", "x", 0, i64::MAX, 1);
+    e.run();
+    let before = cleared(&e, "no_owner");
+    // `current` grows, but with a relation no negated literal names
+    edge(&mut e, "i1", "located", "file:1", 0, i64::MAX, 2);
+    e.run();
+    assert_eq!(cleared(&e, "no_owner"), before, "unrelated growth rebuilt the reader");
+    assert_eq!(e.ask("no_owner(X)").unwrap().len(), 1);
+    assert_eq!(e.ask("open_h(H)").unwrap().len(), 1);
+}
+
+#[test]
+fn growth_that_matches_a_negated_literal_still_flips_it() {
+    let mut e = Engine::new();
+    e.install_program(NEG_PROGRAM).unwrap();
+    e.set_now(10);
+    edge(&mut e, "h1", "hypothesis", "x", 0, i64::MAX, 1);
+    edge(&mut e, "h2", "hypothesis", "y", 0, i64::MAX, 1);
+    edge(&mut e, "i1", "item", "x", 0, i64::MAX, 1);
+    e.run();
+    assert_eq!(e.ask("open_h(H)").unwrap().len(), 2);
+    edge(&mut e, "h1", "status", "refuted", 0, i64::MAX, 2);
+    edge(&mut e, "i1", "owner", "pere", 0, i64::MAX, 2);
+    e.run();
+    assert_eq!(e.ask("open_h(H)").unwrap(), vec!["H=h2".to_string()]);
+    assert!(e.ask("no_owner(X)").unwrap().is_empty());
+}

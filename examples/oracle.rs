@@ -72,6 +72,19 @@ fn main() {
     m.maintain(now);
     phase(&m, "observe", t);
 
+    // New tuples that DO match negated literals: closes an open hypothesis
+    // (`!settled`), gives an owner to an ownerless item (`!current(X,
+    // "requiere_ok_humano", "no")`) and evidence to an unevidenced one.
+    let t = Instant::now();
+    let (_r, _d) = m.observe_extracted(
+        "H_panel_dos_clases_tipo_fallo --status[1.0]--> refuted\n\
+         mcl-1l36 --requiere_ok_humano[1.0]--> no\n\
+         H_needle_embeddings --evidencia[1.0]--> oracle_ev",
+        now,
+    );
+    m.maintain(now);
+    phase(&m, "observe_neg", t);
+
     let t = Instant::now();
     let _ = m.retract_facts("lemmajevgaun --corre_en--> hbd-24");
     phase(&m, "retract", t);

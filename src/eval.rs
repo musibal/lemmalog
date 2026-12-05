@@ -1125,24 +1125,28 @@ impl<A: Annotation> Engine<A> {
                 // strata pass after all its negated inputs were materialized,
                 // and nothing retracts there (verified: retracted set empty on
                 // a 63k-fact cold load), so the staleness pass is skipped.
-                let neg_readers: BTreeSet<(String, String)> = self
-                    .clauses
-                    .iter()
-                    .filter(|c| !c.is_fact)
-                    .flat_map(|c| {
-                        c.body.iter().filter_map(move |l| match l {
-                            Lit::Neg(a) => Some((a.pred.clone(), c.head.pred.clone())),
-                            _ => None,
-                        })
-                    })
-                    .collect();
-                let grew: BTreeSet<&String> = self.change_log[log_mark..]
-                    .iter()
-                    .map(|(_, (p, _))| p)
-                    .collect();
-                for (neg_pred, reader) in &neg_readers {
-                    if grew.contains(neg_pred) {
-                        extra_clear.insert(reader.clone());
+                // A reader only goes stale when a NEW tuple of the negated
+                // predicate can match its negated literal. `!current(X,
+                // "bad_alias", Y)` cannot be flipped by a new
+                // `current(a, "located", b)`, yet clearing on any growth of
+                // `current` rebuilt all 21 negation readers of the live store
+                // on every write (13-26 s, deriving +0).
+                let mut grew: HashMap<&str, Vec<&[Value]>> = HashMap::new();
+                for (_, (p, k)) in &self.change_log[log_mark..] {
+                    grew.entry(p.as_str()).or_default().push(k.as_slice());
+                }
+                for c in self.clauses.iter().filter(|c| !c.is_fact) {
+                    if extra_clear.contains(&c.head.pred) {
+                        continue;
+                    }
+                    let stale = c.body.iter().any(|l| match l {
+                        Lit::Neg(a) => grew.get(a.pred.as_str()).is_some_and(|keys| {
+                            keys.iter().any(|k| self.pattern_may_match(&a.args, k))
+                        }),
+                        _ => false,
+                    });
+                    if stale {
+                        extra_clear.insert(c.head.pred.clone());
                     }
                 }
             }
@@ -2036,6 +2040,19 @@ impl<A: Annotation> Engine<A> {
             }
         }
         None
+    }
+
+    /// Could `key` match the literal pattern `pat` under SOME binding?
+    /// Only constants can rule a tuple out; variables (even repeated ones),
+    /// wildcards and aggregates answer "maybe", so a `false` is a proof that
+    /// no binding of the literal sees this tuple.
+    fn pattern_may_match(&self, pat: &[Term], key: &[Value]) -> bool {
+        pat.len() == key.len()
+            && pat.iter().zip(key).all(|(p, v)| match p {
+                Term::Int(i) => Value::Int(*i) == *v,
+                Term::Sym(s) => self.const_of(s) == Some(*v),
+                Term::Var(_) | Term::Wildcard | Term::Agg(..) => true,
+            })
     }
 
     fn resolve_term(&self, t: &Term, env: &Env<A>) -> Option<Value> {

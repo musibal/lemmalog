@@ -724,3 +724,21 @@ fn a_full_recompute_rebuilds_each_negation_reader_once() {
     assert_eq!(e.ask("no_owner(X)").unwrap().len(), 1);
     assert_eq!(e.ask("open_h(H)").unwrap().len(), 1);
 }
+
+#[test]
+fn provenance_union_is_the_set_union_in_every_sharing_case() {
+    let set = |a: &Ann| a.prov.iter().cloned().collect::<Vec<_>>();
+    let e = Ann::unit();
+    let a = Ann::base(0.5, ["ep1", "ep2"]);
+    let sub = Ann::base(0.5, ["ep2"]);
+    let other = Ann::base(0.5, ["ep3"]);
+    assert_eq!(set(&e.join(&a)), ["ep1", "ep2"]);
+    assert_eq!(set(&a.join(&e)), ["ep1", "ep2"]);
+    assert_eq!(set(&a.join(&a)), ["ep1", "ep2"]);
+    assert_eq!(set(&a.join(&sub)), ["ep1", "ep2"]);
+    assert_eq!(set(&sub.join(&a)), ["ep1", "ep2"]);
+    assert_eq!(set(&a.join(&other)), ["ep1", "ep2", "ep3"]);
+    assert!((a.join(&sub).conf - 0.25).abs() < 1e-12);
+    // shared, not copied: joining with a subset reuses the larger set
+    assert!(std::sync::Arc::ptr_eq(&a.join(&sub).prov, &a.prov));
+}

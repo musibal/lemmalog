@@ -297,7 +297,7 @@ impl Retrieval {
                         entities.push(engine.interner.resolve(*s).to_string());
                     }
                 }
-                let prov = engine.fact(p, &key).map(|f| f.ann.prov).unwrap_or_default();
+                let prov = engine.fact(p, &key).map(|f| (*f.ann.prov).clone()).unwrap_or_default();
                 let idx = facts.len();
                 for e in &entities {
                     by_entity.entry(e.clone()).or_default().push(idx);

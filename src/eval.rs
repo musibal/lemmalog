@@ -5,6 +5,7 @@ use crate::ast::{Clause, ClauseId, CmpOp, Expr, Lit};
 use crate::intern::{AggFn, Interner, Term, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 /// Semiring annotation carried by every fact:
 /// confidence in [0,1] (product t-norm on joins) and provenance
@@ -12,7 +13,23 @@ use std::fmt::Write as _;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ann {
     pub conf: f64,
-    pub prov: BTreeSet<String>,
+    /// Source episodes. Shared, never mutated in place: the join loop
+    /// combines annotations once per candidate row, and copying the set
+    /// each time was the largest allocation cost of the fixpoint.
+    pub prov: Arc<BTreeSet<String>>,
+}
+
+/// Set union that shares instead of copying whenever one side already
+/// holds the answer (empty side, same set, or subset). Same set as
+/// `a ∪ b` in every case; allocation only for a genuinely new set.
+fn prov_union(a: &Arc<BTreeSet<String>>, b: &Arc<BTreeSet<String>>) -> Arc<BTreeSet<String>> {
+    if Arc::ptr_eq(a, b) || b.is_empty() || (b.len() <= a.len() && b.is_subset(a)) {
+        return Arc::clone(a);
+    }
+    if a.is_empty() || a.is_subset(b) {
+        return Arc::clone(b);
+    }
+    Arc::new(a.union(b).cloned().collect())
 }
 
 impl Default for Ann {
@@ -25,14 +42,14 @@ impl Ann {
     pub fn base(conf: f64, prov: impl IntoIterator<Item: Into<String>>) -> Self {
         Ann {
             conf: conf.clamp(0.0, 1.0),
-            prov: prov.into_iter().map(Into::into).collect(),
+            prov: Arc::new(prov.into_iter().map(Into::into).collect()),
         }
     }
 
     pub fn unit() -> Self {
         Ann {
             conf: 1.0,
-            prov: BTreeSet::new(),
+            prov: Arc::default(),
         }
     }
 
@@ -40,7 +57,7 @@ impl Ann {
     pub fn join(&self, other: &Ann) -> Ann {
         Ann {
             conf: (self.conf * other.conf).clamp(0.0, 1.0),
-            prov: self.prov.union(&other.prov).cloned().collect(),
+            prov: prov_union(&self.prov, &other.prov),
         }
     }
 }
@@ -209,7 +226,7 @@ impl Annotation for Ann {
     fn zero() -> Self {
         Ann {
             conf: 0.0,
-            prov: BTreeSet::new(),
+            prov: Arc::default(),
         }
     }
 
@@ -220,7 +237,7 @@ impl Annotation for Ann {
     fn plus(&self, other: &Self) -> Self {
         Ann {
             conf: self.conf.max(other.conf),
-            prov: self.prov.union(&other.prov).cloned().collect(),
+            prov: prov_union(&self.prov, &other.prov),
         }
     }
 
@@ -1703,10 +1720,24 @@ impl<A: Annotation> Engine<A> {
             .copied()
             .filter(|&i| Self::is_agg_clause(&self.clauses[i]))
             .collect();
+        // Only the positive atoms of this stratum ever look a predicate up
+        // in `delta` (fire_delta_version), so copying the pending set of
+        // every other relation was pure allocation: after a full recompute
+        // `pending` holds the whole store, once per stratum.
+        let read_here: BTreeSet<&str> = clauses
+            .iter()
+            .flat_map(|c| c.body.iter())
+            .filter_map(|l| match l {
+                Lit::Pos(a) => Some(a.pred.as_str()),
+                _ => None,
+            })
+            .collect();
         let mut delta: HashMap<String, BTreeSet<Vec<Value>>> = HashMap::new();
-        for (pred, rel) in &self.relations {
-            if !rel.pending.is_empty() {
-                delta.insert(pred.clone(), rel.pending.clone());
+        for pred in read_here {
+            if let Some(rel) = self.relations.get(pred) {
+                if !rel.pending.is_empty() {
+                    delta.insert(pred.to_string(), rel.pending.clone());
+                }
             }
         }
         let mut total_new = 0usize;
@@ -1801,12 +1832,14 @@ impl<A: Annotation> Engine<A> {
             Lit::Pos(a) => a,
             _ => return,
         };
-        let delta_keys: Vec<Vec<Value>> = match delta.get(&atom.pred) {
-            Some(s) => s.iter().cloned().collect(),
+        // `delta` is the caller's local map, not part of `self`, so it can be
+        // walked by reference while the rule body mutates the store.
+        let delta_keys = match delta.get(&atom.pred) {
+            Some(s) => s,
             None => return,
         };
         for k in delta_keys {
-            let ann = match self.relations.get(&atom.pred).and_then(|r| r.get(&k)) {
+            let ann = match self.relations.get(&atom.pred).and_then(|r| r.get(k)) {
                 Some(f) => f.ann.clone(),
                 None => continue,
             };

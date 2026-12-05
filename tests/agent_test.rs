@@ -1098,3 +1098,38 @@ fn installing_a_shadow_rule_warns_about_union() {
     );
     assert!(warns[0].contains("UNION"), "{warns:?}");
 }
+
+#[test]
+fn cached_context_always_equals_a_fresh_index() {
+    use lemmalog::Retrieval;
+    let fresh = |m: &AgentMemory<MockExtractor>, q: &str| {
+        let r = Retrieval::build(&m.engine, m.episodes());
+        r.render(&r.select(q, 400))
+    };
+    let q = "where does alice work and who manages her";
+    let mut m = mem("");
+    m.observe_extracted("alice --works_at--> acme\nalice --manager--> bob", 10);
+    m.maintain(10);
+    assert_eq!(m.context_for_query(q, 400), fresh(&m, q));
+    let v = m.engine.content_version();
+    assert_eq!(m.context_for_query(q, 400), fresh(&m, q), "unchanged store");
+    assert_eq!(m.engine.content_version(), v, "a read must not move the version");
+
+    m.observe_extracted("alice --works_at--> globex", 20);
+    m.maintain(20);
+    assert!(m.context_for_query(q, 400).contains("globex"));
+    assert_eq!(m.context_for_query(q, 400), fresh(&m, q), "after observe");
+
+    m.retract_facts("alice --manager--> bob");
+    assert_eq!(m.context_for_query(q, 400), fresh(&m, q), "after retract");
+
+    let _ = m.what_if("alice --manager--> carol", "current(alice, manager, X)");
+    assert_eq!(m.engine.content_version(), m.engine.content_version());
+    assert!(!m.context_for_query(q, 400).contains("carol"), "what_if leaked");
+    assert_eq!(m.context_for_query(q, 400), fresh(&m, q), "after what_if");
+
+    m.engine.set_now(30);
+    m.engine.invalidate_derived();
+    m.engine.run();
+    assert_eq!(m.context_for_query(q, 400), fresh(&m, q), "after clock advance");
+}

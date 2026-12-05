@@ -539,6 +539,9 @@ pub struct AgentMemory<X: Extractor> {
     last_turn_epoch: u64,
     extra_rules: String,
     hyp_counter: u64,
+    /// Retrieval index and the (content version, episode count) it was built
+    /// from; see `with_retrieval`.
+    retrieval_cache: std::sync::Mutex<Option<(((u64, usize), usize), crate::retrieval::Retrieval)>>,
 }
 
 pub const DEFAULT_RULES: &str = "\
@@ -565,6 +568,7 @@ impl<X: Extractor> AgentMemory<X> {
             last_turn_epoch: 0,
             extra_rules: extra_rules.to_string(),
             hyp_counter: 0,
+            retrieval_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -1111,9 +1115,24 @@ impl<X: Extractor> AgentMemory<X> {
     /// facts first and their provenance episodes last. This is the
     /// "selection, not extraction" answer to context bloat.
     pub fn context_for_query(&self, query: &str, budget_tokens: usize) -> String {
-        let r = crate::retrieval::Retrieval::build(&self.engine, &self.episodes);
-        let sel = r.select(query, budget_tokens);
-        r.render(&sel)
+        self.with_retrieval(|r| {
+            let sel = r.select(query, budget_tokens);
+            r.render(&sel)
+        })
+    }
+
+    /// Run `f` on the BM25/graph index of the current store, rebuilding it
+    /// only when a row or the episode list changed since it was built. The
+    /// rebuild was most of every `lemmalog_context` call (~1.3 s on the live
+    /// store) while the store had not moved.
+    fn with_retrieval<T>(&self, f: impl FnOnce(&crate::retrieval::Retrieval) -> T) -> T {
+        let key = (self.engine.content_version(), self.episodes.len());
+        let mut cache = self.retrieval_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.as_ref().map(|(k, _)| *k) != Some(key) {
+            let r = crate::retrieval::Retrieval::build(&self.engine, &self.episodes);
+            *cache = Some((key, r));
+        }
+        f(&cache.as_ref().expect("just built").1)
     }
 
     /// Retract base facts given in the line protocol. Each open `edge`

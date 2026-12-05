@@ -366,6 +366,10 @@ pub struct Relation<A = Ann> {
     idx: FxMap<usize, FxMap<Value, Vec<usize>>>,
     /// Facts added since the last completed `run()` (epoch delta).
     pub pending: BTreeSet<Vec<Value>>,
+    /// Bumped by every row mutation (insert, annotation merge, remove,
+    /// clear): readers that cache something built from the rows compare
+    /// versions instead of contents.
+    version: u64,
 }
 
 /// Provenance witnesses per fact are capped: `why()` needs one derivation,
@@ -380,6 +384,7 @@ impl<A> Default for Relation<A> {
             by_key: FxMap::default(),
             idx: FxMap::default(),
             pending: BTreeSet::new(),
+            version: 0,
         }
     }
 }
@@ -387,6 +392,7 @@ impl<A> Default for Relation<A> {
 impl<A: Annotation> Relation<A> {
     /// Insert or merge. Returns true if the fact is new.
     fn insert(&mut self, args: Vec<Value>, f: StoredFact<A>) -> bool {
+        self.version += 1;
         if let Some(&id) = self.by_key.get(&args) {
             let existing = &mut self.rows[id].fact;
             // lattice-merge annotations: the semiring sum
@@ -417,6 +423,7 @@ impl<A: Annotation> Relation<A> {
         let Some(&id) = self.by_key.get(args) else {
             return false;
         };
+        self.version += 1;
         let last = self.rows.len() - 1;
         self.unindex_row(id);
         self.by_key.remove(args);
@@ -458,6 +465,7 @@ impl<A: Annotation> Relation<A> {
 
     /// Clear all contents (scoped recompute).
     fn clear(&mut self) {
+        self.version += 1;
         self.rows.clear();
         self.by_key.clear();
         self.idx.clear();
@@ -508,6 +516,7 @@ impl<A: Annotation> Relation<A> {
     /// under the witness cap; returns true (existing) either way.
     pub fn merge_ann(&mut self, args: &[Value], ann: &A, support: Support) -> bool {
         if let Some(&id) = self.by_key.get(args) {
+            self.version += 1;
             let existing = &mut self.rows[id].fact;
             existing.ann = existing.ann.plus(ann);
             if existing.supports.len() < SUPPORT_CAP && !existing.supports.contains(&support) {
@@ -1755,6 +1764,14 @@ impl<A: Annotation> Engine<A> {
 
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// Changes whenever any row anywhere changes: per-relation versions only
+    /// grow and the relation table never drops an entry (what_if restores
+    /// an exact copy, versions included), so equal values mean equal rows.
+    pub fn content_version(&self) -> (u64, usize) {
+        let sum = self.relations.values().map(|r| r.version).sum();
+        (sum, self.relations.len())
     }
 
     /// Seminaive evaluation of one stratum.

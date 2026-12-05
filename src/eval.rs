@@ -1026,6 +1026,12 @@ impl<A: Annotation> Engine<A> {
                 t_run.elapsed().as_secs_f64() * 1000.0
             );
         }
+        // A full recompute clears every derived relation and rebuilds the
+        // strata in order, exactly like a cold load: each reader runs after
+        // all its negated inputs are complete and every aggregate folds over
+        // a finished body, so the invalidation passes below have nothing
+        // stale to find (the oracle confirms byte-identical results).
+        let from_scratch = self.program_dirty && strata_pre.is_some();
         if self.program_dirty {
             if let Some(s) = &strata_pre {
                 let t0 = std::time::Instant::now();
@@ -1112,7 +1118,10 @@ impl<A: Annotation> Engine<A> {
         // reach every transitive dependent of what it cleared and changed).
         let mut log_mark = self.last_run_log_len;
         let mut guard = 0;
-        loop {
+        if from_scratch {
+            self.retracted.clear();
+        }
+        while !from_scratch {
             guard += 1;
             if guard > strata.len() + 2 {
                 break;

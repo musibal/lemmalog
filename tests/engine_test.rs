@@ -703,3 +703,24 @@ fn growth_that_matches_a_negated_literal_still_flips_it() {
     assert_eq!(e.ask("open_h(H)").unwrap(), vec!["H=h2".to_string()]);
     assert!(e.ask("no_owner(X)").unwrap().is_empty());
 }
+
+#[test]
+fn a_full_recompute_rebuilds_each_negation_reader_once() {
+    let mut e = Engine::new();
+    e.install_program(NEG_PROGRAM).unwrap();
+    e.set_now(10);
+    edge(&mut e, "h1", "hypothesis", "x", 0, i64::MAX, 1);
+    edge(&mut e, "i1", "item", "x", 0, i64::MAX, 1);
+    // an owner row DOES match !current(X, "owner", _), so a growth-triggered
+    // pass after the rebuild would clear the reader a second time
+    edge(&mut e, "i2", "item", "y", 0, i64::MAX, 1);
+    edge(&mut e, "i2", "owner", "pere", 0, i64::MAX, 1);
+    e.run();
+    let before = cleared(&e, "no_owner");
+    e.invalidate_derived();
+    e.run();
+    // program_recompute clears it once; no second invalidation pass
+    assert_eq!(cleared(&e, "no_owner"), before + 1);
+    assert_eq!(e.ask("no_owner(X)").unwrap().len(), 1);
+    assert_eq!(e.ask("open_h(H)").unwrap().len(), 1);
+}

@@ -772,3 +772,21 @@ fn change_feed_is_bounded_and_reports_its_floor() {
     assert_eq!(e.last_hypothetical_facts, 2);
     assert_eq!(e.query("q", &[]).len(), 40, "store restored");
 }
+
+#[test]
+fn batch_head_counts_report_rows_per_rule_head() {
+    let mut e = Engine::new();
+    let (a, b, c) = (e.sym("a"), e.sym("b"), e.sym("c"));
+    e.declare("p", &[a], Ann::unit());
+    e.declare("p", &[b], Ann::unit());
+    e.declare("r", &[c], Ann::unit());
+    e.run();
+    let id = e.install_program("q(X) :- p(X).\nq(X) :- r(X).\ns(X) :- r(X).\nmulti(\"q\").").unwrap();
+    e.run();
+    e.run(); // a second run derives nothing new; the report must not drop to 0
+    assert_eq!(
+        e.batch_head_counts(&id),
+        vec![("q".to_string(), 3), ("s".to_string(), 1)]
+    );
+    assert!(e.batch_head_counts("nope").is_empty());
+}

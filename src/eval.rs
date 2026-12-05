@@ -1733,6 +1733,26 @@ impl<A: Annotation> Engine<A> {
             .collect()
     }
 
+    /// Rows currently held by each rule head of a batch, in first-seen
+    /// order. This is what a freshly installed batch contributes; the count
+    /// `run()` returns is a delta and reads 0 whenever the backfill already
+    /// happened (or, after a full recompute, counts the whole store).
+    pub fn batch_head_counts(&self, id: &str) -> Vec<(String, usize)> {
+        let Some(pos) = self.rule_batches.iter().position(|(b, _, _)| b == id) else {
+            return Vec::new();
+        };
+        let start = pos.checked_sub(1).map_or(0, |i| self.rule_batches[i].2);
+        let end = self.rule_batches[pos].2.min(self.clauses.len());
+        let mut out: Vec<(String, usize)> = Vec::new();
+        for c in self.clauses[start.min(end)..end].iter().filter(|c| !c.is_fact) {
+            if !out.iter().any(|(p, _)| *p == c.head.pred) {
+                let n = self.relations.get(&c.head.pred).map_or(0, |r| r.len());
+                out.push((c.head.pred.clone(), n));
+            }
+        }
+        out
+    }
+
     /// Uninstall a rule batch (revertable rules). Derived facts are
     /// recomputed on the next `run()` without the removed rules, and the
     /// rows the batch's own fact clauses already fed into base relations

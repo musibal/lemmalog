@@ -853,9 +853,15 @@ fn tool_call(state: &mut State, name: &str, args: &J, path: Option<&str>) -> Res
             sync_clock(state);
             match state.memory.install_rules(rules) {
                 Ok(id) => {
-                    let n = engine_of(state).run();
-let purged = state.memory.purge_declared_escalations();
-                    let mut out = format!("installed {id}; backfill derived +{n} facts; queue purged {purged}");
+                    engine_of(state).run();
+                    let purged = state.memory.purge_declared_escalations();
+                    let heads: Vec<String> = engine_of(state)
+                        .batch_head_counts(&id)
+                        .into_iter()
+                        .map(|(p, n)| format!("{p}={n}"))
+                        .collect();
+                    let heads = if heads.is_empty() { "none (facts only)".to_string() } else { heads.join(", ") };
+                    let mut out = format!("installed {id}; rows per rule head: {heads}; queue purged {purged}");
                     for w in state.memory.batch_conflicts(&id) {
                         out.push_str(&format!("\nWARNING: {w}"));
                     }
